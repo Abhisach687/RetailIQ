@@ -1,0 +1,123 @@
+# ==============================
+# Python
+# ==============================
+__pycache__/
+*.py[cod]
+*.egg-info/
+.eggs/
+build/
+dist/
+
+# ==============================
+# Virtual Environments
+# ==============================
+.venv/
+venv/
+env/
+ENV/
+
+# ==============================
+# Environment Variables & Secrets
+# ==============================
+.env
+.env.*
+!.env.example
+secrets/
+credentials.json
+*.pem
+*.key
+
+# ==============================
+# Datasets
+# ==============================
+datasets/raw/*
+datasets/processed/*
+datasets/interim/*
+
+# Preserve directory structure
+!datasets/raw/.gitkeep
+!datasets/processed/.gitkeep
+!datasets/interim/.gitkeep
+
+# ==============================
+# Jupyter Notebook
+# ==============================
+.ipynb_checkpoints/
+.jupyter/
+
+# ==============================
+# ML Models & Checkpoints
+# ==============================
+*.pkl
+*.pickle
+*.joblib
+*.pt
+*.pth
+*.h5
+*.keras
+*.ckpt
+*.onnx
+*.safetensors
+checkpoints/
+saved_models/
+
+# ==============================
+# Experiment Tracking
+# ==============================
+mlruns/
+mlartifacts/
+mlflow.db
+wandb/
+lightning_logs/
+tensorboard/
+optuna.db
+
+# ==============================
+# Logs & Temporary Files
+# ==============================
+logs/
+*.log
+tmp/
+temp/
+*.tmp
+
+# ==============================
+# Cache
+# ==============================
+.cache/
+.huggingface/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+
+# ==============================
+# Databases
+# ==============================
+*.db
+*.sqlite
+*.sqlite3
+
+# ==============================
+# Frontend
+# ==============================
+node_modules/
+.next/
+out/
+.vite/
+
+# ==============================
+# IDE & Editors
+# ==============================
+.vscode/
+.idea/
+*.swp
+*.swo
+
+# ==============================
+# Operating Systems
+# ==============================
+.DS_Store
+Thumbs.db
+Desktop.ini
