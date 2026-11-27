@@ -60,6 +60,7 @@ datasets/interim/*
 *.safetensors
 checkpoints/
 saved_models/
+metrics/*
 
 # ==============================
 # Experiment Tracking
