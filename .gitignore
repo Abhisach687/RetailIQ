@@ -61,6 +61,7 @@ datasets/interim/*
 checkpoints/
 saved_models/
 metrics/*
+PROJECT_PLAN.md
 
 # ==============================
 # Experiment Tracking
