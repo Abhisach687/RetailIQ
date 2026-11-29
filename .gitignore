@@ -60,8 +60,10 @@ datasets/interim/*
 *.safetensors
 checkpoints/
 saved_models/
+# Local scorecards, diagrams, and the metrics guide stay out of git.
 metrics/*
 PROJECT_PLAN.md
+PIPELINE_COMMANDS.md
 
 # ==============================
 # Experiment Tracking
