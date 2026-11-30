@@ -80,6 +80,93 @@ def calculate_metrics(predictions: pd.DataFrame) -> dict[str, float | int]:
     return result
 
 
+def _check_expected_targets(
+    predictions: pd.DataFrame,
+    expected: pd.DataFrame | None,
+    row_keys: list[str],
+    split_name: str,
+) -> None:
+    """Fail early if a model used different target rows or actual values.
+
+    Matching row counts alone are not enough: two models could score different
+    store-product rows with the same total. This check makes comparisons exact.
+    """
+    if expected is None:
+        return
+
+    target_column = "actual" if "actual" in expected.columns else "sale_amount"
+    missing_prediction_columns = set([*row_keys, "actual"]) - set(predictions.columns)
+    missing_expected_columns = set([*row_keys, target_column]) - set(expected.columns)
+    if missing_prediction_columns or missing_expected_columns:
+        raise ValueError(
+            f"Cannot verify {split_name} target rows; missing prediction columns "
+            f"{sorted(missing_prediction_columns)} or expected columns "
+            f"{sorted(missing_expected_columns)}."
+        )
+
+    # CSV-loaded dates are usually strings, while freshly generated dates are
+    # pandas Timestamps. Normalize both representations before joining so the
+    # same date cannot be mistaken for two different keys.
+    scored = normalize_date_keys(predictions[[*row_keys, "actual"]], row_keys)
+    targets = normalize_date_keys(
+        expected[[*row_keys, target_column]].rename(
+            columns={target_column: "expected_actual"}
+        ),
+        row_keys,
+    )
+
+    if scored.duplicated(row_keys).any():
+        raise ValueError(f"{split_name} predictions contain duplicate target rows.")
+    if targets.duplicated(row_keys).any():
+        raise ValueError(f"Expected {split_name} targets contain duplicate rows.")
+
+    aligned = targets.merge(
+        scored,
+        on=row_keys,
+        how="outer",
+        indicator=True,
+        validate="one_to_one",
+    )
+    if (aligned["_merge"] != "both").any():
+        missing = int((aligned["_merge"] == "left_only").sum())
+        extra = int((aligned["_merge"] == "right_only").sum())
+        raise ValueError(
+            f"{split_name} row coverage differs from the shared evaluation set: "
+            f"{missing} expected rows are missing and {extra} unexpected rows were scored."
+        )
+
+    same_actual = np.isclose(
+        aligned["expected_actual"].to_numpy(dtype=float),
+        aligned["actual"].to_numpy(dtype=float),
+        rtol=1e-6,
+        atol=1e-7,
+        equal_nan=False,
+    )
+    if not same_actual.all():
+        raise ValueError(
+            f"{split_name} actual target values differ from the shared evaluation set."
+        )
+
+
+def normalize_date_keys(frame: pd.DataFrame, row_keys: list[str]) -> pd.DataFrame:
+    """Return a copy whose date keys use consistent normalized timestamps."""
+    normalized = frame.copy()
+    for column in ("fold_origin", "dt"):
+        if column in row_keys:
+            try:
+                parsed_dates = pd.to_datetime(
+                    normalized[column], errors="coerce"
+                )
+                if parsed_dates.isna().any():
+                    raise ValueError("one or more date values are missing")
+                normalized[column] = parsed_dates.dt.normalize()
+            except (TypeError, ValueError) as error:
+                raise ValueError(
+                    f"Date key '{column}' contains values that cannot be parsed."
+                ) from error
+    return normalized
+
+
 def metrics_by_group(
     predictions: pd.DataFrame,
     group_columns: list[str],
@@ -100,16 +187,41 @@ def _best_baseline(
     validation: pd.DataFrame,
 ) -> tuple[str | None, dict[str, float | int] | None]:
     """Find the strongest existing baseline on these same forecast rows."""
-    common_keys = validation[ROW_KEYS].drop_duplicates()
+    current_targets = normalize_date_keys(
+        validation[[*ROW_KEYS, "actual"]], ROW_KEYS
+    ).drop_duplicates()
+    common_keys = current_targets[ROW_KEYS]
     candidates: list[tuple[str, dict[str, float | int]]] = []
     for name in BASELINE_MODELS:
         path = output_root / name / "validation_predictions.csv"
         if not path.exists():
             continue
-        saved = pd.read_csv(path, parse_dates=["dt"])
-        shared = saved.merge(common_keys, on=ROW_KEYS, how="inner")
-        if len(shared):
-            candidates.append((name, calculate_metrics(shared)))
+        saved = normalize_date_keys(pd.read_csv(path), ROW_KEYS)
+        shared = saved.merge(
+            current_targets,
+            on=ROW_KEYS,
+            how="inner",
+            suffixes=("_saved", "_current"),
+            validate="one_to_one",
+        )
+        if len(shared) != len(common_keys):
+            raise ValueError(
+                f"Saved baseline '{name}' does not cover every current validation row. "
+                "Refresh baselines with `pipeline train baselines --retrain` before comparing."
+            )
+        if not np.isclose(
+            shared["actual_saved"].to_numpy(dtype=float),
+            shared["actual_current"].to_numpy(dtype=float),
+            rtol=1e-6,
+            atol=1e-7,
+            equal_nan=False,
+        ).all():
+            raise ValueError(
+                f"Saved baseline '{name}' has different actual targets. "
+                "Refresh baselines with `pipeline train baselines --retrain` before comparing."
+            )
+        shared.rename(columns={"actual_current": "actual"}, inplace=True)
+        candidates.append((name, calculate_metrics(shared)))
     if not candidates:
         return None, None
     # MAE is the headline error score, so use it consistently for the chart
@@ -330,8 +442,8 @@ def _make_charts(
             linewidth=1.2,
             ax=curve_ax,
         )
-        curve_ax.set_title("LightGBM training and validation loss")
-        curve_ax.set_xlabel("Boosting round")
+        curve_ax.set_title("Training and validation loss on scorecard weeks")
+        curve_ax.set_xlabel("Training step")
         curve_ax.set_ylabel("L1 loss (MAE; lower is better)")
         curve_ax.legend(title="Data", frameon=False)
         curve_ax.grid(alpha=0.2)
@@ -348,7 +460,7 @@ METRIC_DESCRIPTIONS = [
     ("macro_series_mae", "Series-average MAE", "Gives each store-product series equal weight. Lower is better."),
     ("mase", "MASE", "Error relative to each series' historical weekly-change scale. Below 1 is better."),
     ("mase_coverage_pct", "MASE coverage", "Share of forecasts with a usable historical scale."),
-    ("prediction_coverage_pct", "Prediction coverage", "Share of target rows with a usable prediction; aim for 100%."),
+    ("prediction_coverage_pct", "Prediction coverage", "Share of expected target rows with a usable prediction; aim for 100%."),
     ("fallback_pct", "Baseline fallback share", "Share of rule-based forecasts that needed a fallback."),
 ]
 
@@ -392,59 +504,116 @@ def write_model_report(
     notes: list[str],
     output_root: Path,
     *,
+    expected_validation: pd.DataFrame | None = None,
+    expected_holdout: pd.DataFrame | None = None,
     train_metrics: dict[str, float | int] | None = None,
     parameters: dict[str, Any] | None = None,
     tuning_results: pd.DataFrame | None = None,
     feature_importance: pd.DataFrame | None = None,
     learning_curve: pd.DataFrame | None = None,
+    comparison_note: str | None = None,
+    save_prediction_files: bool = True,
+    diagnostic_learning_curve: pd.DataFrame | None = None,
+    baseline_candidates: dict[str, pd.DataFrame] | None = None,
 ) -> dict[str, dict[str, float | int]]:
     """Save one short readable scorecard and keep detailed files beside it."""
     folder = output_root / model_name
     diagrams = folder / "diagrams"
     folder.mkdir(parents=True, exist_ok=True)
 
-    validation.to_csv(folder / "validation_predictions.csv", index=False)
-    holdout.to_csv(folder / "holdout_predictions.csv", index=False)
+    _check_expected_targets(
+        validation,
+        expected_validation,
+        ROW_KEYS,
+        "rolling validation",
+    )
+    _check_expected_targets(
+        holdout,
+        expected_holdout,
+        [*SERIES_KEYS, "dt"],
+        "held-out evaluation",
+    )
+
+    prediction_prefix = "" if save_prediction_files else "comparison_"
+    validation.to_csv(
+        folder / f"{prediction_prefix}validation_predictions.csv", index=False
+    )
+    holdout.to_csv(
+        folder / f"{prediction_prefix}holdout_predictions.csv", index=False
+    )
     validation_metrics = calculate_metrics(validation)
     holdout_metrics = calculate_metrics(holdout) if len(holdout) else {}
 
     # Keep these breakdowns available without putting every number in metrics.md.
     metrics_by_group(validation, ["fold_origin"]).to_csv(
-        folder / "validation_by_week.csv", index=False
+        folder / f"{prediction_prefix}validation_by_week.csv", index=False
     )
     metrics_by_group(validation, ["horizon_day"]).to_csv(
-        folder / "validation_by_forecast_day.csv", index=False
+        folder / f"{prediction_prefix}validation_by_forecast_day.csv", index=False
     )
 
     baseline_name = None
     baseline_metrics = None
     if model_name not in BASELINE_MODELS:
-        baseline_name, baseline_metrics = _best_baseline(output_root, validation)
+        if baseline_candidates is None:
+            baseline_name, baseline_metrics = _best_baseline(output_root, validation)
+        elif baseline_candidates:
+            scored_baselines = [
+                (name, calculate_metrics(candidate))
+                for name, candidate in baseline_candidates.items()
+            ]
+            baseline_name, baseline_metrics = min(
+                scored_baselines,
+                key=lambda result: (result[1]["mae"], result[1]["wape_pct"]),
+            )
+    # Search and candidate-selection curves describe weeks used to choose
+    # settings. Keep them in the detailed CSV, but use only untouched
+    # comparison folds in the main fit chart.
+    chart_learning_curve = (
+        diagnostic_learning_curve
+        if diagnostic_learning_curve is not None
+        else learning_curve
+    )
+    if (
+        chart_learning_curve is not None
+        and "phase" in chart_learning_curve.columns
+        and (chart_learning_curve["phase"] == "comparison").any()
+    ):
+        chart_learning_curve = chart_learning_curve.loc[
+            chart_learning_curve["phase"] == "comparison"
+        ].copy()
+
     _make_charts(
         validation,
         diagrams,
         train_metrics,
         baseline_metrics,
-        learning_curve,
+        chart_learning_curve,
     )
 
     # Keep run settings and technical diagnostics available for later work.
     if train_metrics is not None:
-        (folder / "train_metrics.json").write_text(
+        metric_filename = (
+            "train_metrics.json"
+            if save_prediction_files
+            else "comparison_train_metrics.json"
+        )
+        (folder / metric_filename).write_text(
             json.dumps(train_metrics, indent=2), encoding="utf-8"
         )
-    (folder / "parameters.json").write_text(
-        json.dumps(parameters or {}, indent=2, default=str), encoding="utf-8"
-    )
-    (folder / "run_notes.json").write_text(
-        json.dumps(notes, indent=2), encoding="utf-8"
-    )
-    if tuning_results is not None:
-        tuning_results.to_csv(folder / "hyperparameter_search.csv", index=False)
-    if feature_importance is not None:
-        feature_importance.to_csv(folder / "feature_importance.csv", index=False)
-    if learning_curve is not None and not learning_curve.empty:
-        learning_curve.to_csv(folder / "learning_curve.csv", index=False)
+    if save_prediction_files:
+        (folder / "parameters.json").write_text(
+            json.dumps(parameters or {}, indent=2, default=str), encoding="utf-8"
+        )
+        (folder / "run_notes.json").write_text(
+            json.dumps(notes, indent=2), encoding="utf-8"
+        )
+        if tuning_results is not None:
+            tuning_results.to_csv(folder / "hyperparameter_search.csv", index=False)
+        if feature_importance is not None:
+            feature_importance.to_csv(folder / "feature_importance.csv", index=False)
+        if learning_curve is not None and not learning_curve.empty:
+            learning_curve.to_csv(folder / "learning_curve.csv", index=False)
 
     if baseline_metrics is not None:
         baseline_mae = float(baseline_metrics["mae"])
@@ -470,15 +639,28 @@ def write_model_report(
 
     if learning_curve is not None and not learning_curve.empty:
         loss_story = (
-            "LightGBM learns by minimizing L1 loss, which is mean absolute error. Lower validation loss is better. "
+            "This model minimizes L1 loss, which is mean absolute error. Lower validation loss is better. "
             "If training loss falls while validation loss stops falling or rises, the model may be overfitting."
         )
-    elif train_metrics is None:
+    elif model_name in BASELINE_MODELS:
         loss_story = "A fixed baseline has no training loss curve."
+    elif train_metrics is None:
+        loss_story = "No aligned training-loss curve was available for this saved run."
     else:
         loss_story = "Training used L1 loss (mean absolute error). The fit chart shows the final training-validation gap."
 
-    if tuning_results is not None and not tuning_results.empty:
+    if comparison_note:
+        tuning_story = (
+            "This scorecard uses the saved tuning outputs, but reevaluation did not repeat "
+            "the search. See the reevaluation note above before interpreting validation scores."
+            if tuning_results is not None and not tuning_results.empty
+            else ""
+        )
+    elif (
+        tuning_results is not None
+        and not tuning_results.empty
+        and {"is_default", "confirmation_mae"}.issubset(tuning_results.columns)
+    ):
         selected_trial = tuning_results.iloc[0]
         selected_label = (
             "the untuned defaults"
@@ -487,17 +669,23 @@ def write_model_report(
         )
         tuning_story = (
             f"The search compared {len(tuning_results)} settings on the first validation week. "
-            "It then rechecked the top search candidates and the untuned defaults on the same later weeks. "
+            "It then compared the top candidates and untuned defaults on intermediate selection weeks. "
             f"The selected choice was {selected_label}, with confirmation MAE "
-            f"{float(selected_trial['confirmation_mae']):.3f}. It cannot score worse than the untuned "
-            "defaults on those confirmation weeks by MAE. WAPE and L1 break ties. "
+            f"{float(selected_trial['confirmation_mae']):.3f}. Its main validation score below uses separate, later weeks, "
+            "so it can be better or worse than the untuned model there. "
             "`hyperparameter_search.csv` shows every search score and the confirmed candidates. "
+            "The fit chart uses only untouched comparison-week learning curves; search and selection details remain in `learning_curve.csv`. "
             "The separate held-out evaluation week was not used to choose settings."
+        )
+    elif tuning_results is not None and not tuning_results.empty:
+        tuning_story = (
+            "Saved tuning details are available in `hyperparameter_search.csv`. "
+            "The file uses an older format, so this report does not summarize its selection scores."
         )
     else:
         tuning_story = ""
 
-    if train_metrics is None:
+    if model_name in BASELINE_MODELS:
         fit_story = (
             "This is a rule-based forecast, so overfitting and underfitting do not apply. "
             "Its validation scores are the benchmark for learned models."
@@ -505,6 +693,17 @@ def write_model_report(
         fit_visual = "No training-fit chart is needed for a rule-based forecast."
         fit_chart_note = ""
         fit_explanation = "Compare this rule's MAE and WAPE with the other model scorecards."
+    elif train_metrics is None:
+        fit_story = (
+            "Training errors could not be matched to these validation weeks, so this report "
+            "cannot make a reliable overfitting or underfitting assessment."
+        )
+        fit_visual = "No aligned training-fit chart is available for this saved run."
+        fit_chart_note = ""
+        fit_explanation = (
+            "Validation and held-out scores still describe forecast performance; "
+            "training loss is needed to diagnose model fit."
+        )
     else:
         _, fit_story = _fit_assessment(
             train_metrics, validation_metrics, baseline_metrics
@@ -512,7 +711,7 @@ def write_model_report(
         fit_visual = "![Training error, validation error, and learning curves](diagrams/fit_diagnostics.png)"
         if learning_curve is not None and not learning_curve.empty:
             fit_chart_note = (
-                "Left: the dashed line is the best simple forecast. Right: each pair of lines shows one validation week; "
+                "Left: the dashed line is the best simple forecast. Right: each pair of lines shows one scorecard week; "
                 "falling training loss with validation loss that stops falling or rises is an overfitting warning."
             )
         else:
@@ -545,6 +744,9 @@ def write_model_report(
         if holdout_metrics
         else "No final held-out score is available."
     )
+    comparison_section = (
+        f"## Reevaluation note\n\n{comparison_note}" if comparison_note else ""
+    )
     report = f"""# {model_name.replace('_', ' ').title()} results
 
 ## How well did it do?
@@ -556,6 +758,12 @@ MAE is the average size of a miss, in normalized-sales units. WAPE is total erro
 Sales are globally normalized in the source data; they are not units sold or revenue. This is a continuous regression problem, so classification scores and log loss do not apply. WAPE is used instead of MAPE because some recorded sales are zero.
 
 {validation_scope} {holdout_scope} Compare models on the same validation origins; the final evaluation is a later, separate period. {baseline_story}
+
+{comparison_section}
+
+## Can I compare this score with another model?
+
+Compare validation scores only when the listed rolling origins match and prediction coverage is 100%. In a fresh default five-fold run, the first week searches settings, intermediate weeks select them, and the latest two weeks stay untouched for the main validation score. Older runs may have used a different selection process; reevaluation aligns forecast rows but cannot change which weeks informed tuning. Before writing new training results, the pipeline checks that models have exactly the same target rows and actual values. The held-out score uses the shared `eval.parquet` targets. Training error is only a fit diagnostic; use validation and held-out scores to rank models.
 
 ## Is it overfitting, underfitting, or reasonably fitted?
 
