@@ -109,16 +109,18 @@ def tune_on_rolling_folds(
     search_progress_callback=None,
     confirmation_progress_callback=None,
 ) -> tuple[dict[str, Any], pd.DataFrame, pd.DataFrame, list[FoldFit]]:
-    """Search once, then confirm top settings and defaults on later weeks.
+    """Search, select on intermediate weeks, then score on untouched weeks.
 
-    The first week quickly ranks the random search. The top few settings and
-    the exact untuned defaults are then fit on the later rolling weeks. Picking
-    the lowest MAE from this confirmed group guarantees the selected setting
-    is no worse than the default on those same validation weeks. A separate
-    held-out evaluation week is still needed to estimate future performance.
+    The earliest week ranks candidates. The next weeks choose among the top
+    candidates and the exact defaults. The latest two weeks are held aside
+    until settings are fixed, so their scores are a fair comparison with
+    untuned models. The final evaluation parquet remains untouched as well.
     """
-    if len(origins) < 2:
-        raise ValueError("LightGBM tuning needs at least two rolling folds.")
+    if len(origins) < 5:
+        raise ValueError(
+            "LightGBM tuning needs at least five rolling folds: one search week, "
+            "two candidate-selection weeks, and two untouched comparison weeks."
+        )
 
     candidates = make_parameter_candidates(number_of_trials, seed)
     result_by_trial: dict[int, dict[str, Any]] = {}
@@ -169,8 +171,8 @@ def tune_on_rolling_folds(
     if 1 not in shortlist:
         shortlist.append(1)
 
-    # Stage 2: make a fair, same-week comparison on later rolling origins.
-    confirmation_origins = origins[1:]
+    # Stage 2: choose a candidate using only intermediate validation weeks.
+    confirmation_origins = origins[1:-2]
     total_confirmation_fits = len(shortlist) * len(confirmation_origins)
     completed_confirmation_fits = 0
     confirmation_fits_by_trial: dict[int, list[FoldFit]] = {}
@@ -221,8 +223,8 @@ def tune_on_rolling_folds(
             }
         )
 
-    # The default configuration is always confirmed, so this selection cannot
-    # lose to the untuned defaults on MAE over the same confirmation weeks.
+    # The exact default is always confirmed, providing a same-week selection
+    # reference. These weeks are not used for the reported comparison score.
     selected_trial = min(
         shortlist,
         key=lambda trial: (
@@ -236,6 +238,33 @@ def tune_on_rolling_folds(
         row.setdefault("confirmed", False)
         row.setdefault("selected", False)
 
+    selected_parameters = candidates[selected_trial - 1].copy()
+    comparison_origins = origins[-2:]
+    selected_comparison_fits: list[FoldFit] = []
+    for origin in comparison_origins:
+        fit = fit_validation_fold(
+            panel,
+            origin,
+            {**DEFAULT_PARAMETERS, **selected_parameters},
+            max_train_rows=max_train_rows,
+            random_state=seed,
+            early_stopping_rounds=100,
+            log_period=0,
+        )
+        selected_comparison_fits.append(fit)
+
+    comparison_predictions = pd.concat(
+        [fit.predictions for fit in selected_comparison_fits], ignore_index=True
+    )
+    comparison_metrics = calculate_metrics(comparison_predictions)
+    result_by_trial[selected_trial].update(
+        {
+            "comparison_mae": comparison_metrics["mae"],
+            "comparison_wape_pct": comparison_metrics["wape_pct"],
+            "comparison_folds": len(selected_comparison_fits),
+        }
+    )
+
     results = pd.DataFrame(result_by_trial.values()).sort_values(
         ["selected", "confirmed", "confirmation_mae", "search_mae"],
         ascending=[False, False, True, True],
@@ -243,15 +272,17 @@ def tune_on_rolling_folds(
     ).reset_index(drop=True)
     results["search_rank"] = results["search_mae"].rank(method="min").astype(int)
 
-    selected_parameters = candidates[selected_trial - 1].copy()
-    selected_fits = confirmation_fits_by_trial[selected_trial]
     curve_rows = _curve_rows(search_fits[selected_trial], search_origin, "search")
-    for origin, fit in zip(confirmation_origins, selected_fits):
-        curve_rows.extend(_curve_rows(fit, origin, "confirmation"))
+    for origin, fit in zip(
+        confirmation_origins, confirmation_fits_by_trial[selected_trial]
+    ):
+        curve_rows.extend(_curve_rows(fit, origin, "selection"))
+    for origin, fit in zip(comparison_origins, selected_comparison_fits):
+        curve_rows.extend(_curve_rows(fit, origin, "comparison"))
 
     return (
         selected_parameters,
         results,
         pd.DataFrame(curve_rows),
-        selected_fits,
+        selected_comparison_fits,
     )
