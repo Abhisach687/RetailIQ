@@ -8,7 +8,7 @@ from typing import Any
 import numpy as np
 import pandas as pd
 
-from src.data import ID_FEATURES, RetailPanel, SERIES_KEYS, TARGET, rows_for_window
+from src.data import ID_FEATURES, RetailPanel, TARGET, attach_mase_scale, rows_for_window
 from src.evaluation import calculate_metrics
 
 
@@ -97,21 +97,6 @@ def to_model_matrix(
     return matrix
 
 
-def _attach_mase_scale(
-    panel: RetailPanel,
-    predictions: pd.DataFrame,
-    origin: pd.Timestamp,
-) -> pd.DataFrame:
-    """Attach a training-only weekly error scale for each predicted series."""
-    row_keys = pd.MultiIndex.from_frame(predictions[SERIES_KEYS])
-    series_codes = panel.series_keys.get_indexer(row_keys)
-    if (series_codes < 0).any():
-        raise ValueError("A forecast row contains a series with no training history.")
-    scales = panel.seasonal_naive_scales(origin)
-    predictions["mase_scale"] = scales[series_codes]
-    return predictions
-
-
 def _make_estimator(parameters: dict[str, Any]):
     lgb = _lightgbm()
     values = DEFAULT_PARAMETERS.copy()
@@ -172,7 +157,7 @@ def fit_validation_fold(
     output["model"] = "lightgbm"
     output["fold_origin"] = origin.date().isoformat()
     output["horizon_day"] = (output["dt"] - origin).dt.days.astype(np.int8)
-    output = _attach_mase_scale(panel, output, origin)
+    output = attach_mase_scale(panel, output, origin)
 
     gains = model.booster_.feature_importance(importance_type="gain")
     importance = pd.DataFrame({"feature": FEATURE_COLUMNS, "gain": gains})
@@ -220,7 +205,7 @@ def fit_final_model(
     output["model"] = "lightgbm"
     output["fold_origin"] = final_origin.date().isoformat()
     output["horizon_day"] = (output["dt"] - final_origin).dt.days.astype(np.int8)
-    output = _attach_mase_scale(panel, output, final_origin)
+    output = attach_mase_scale(panel, output, final_origin)
     holdout_metrics = calculate_metrics(output)
     return model, categories, output, holdout_metrics
 
