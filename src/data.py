@@ -336,6 +336,21 @@ class RetailPanel:
         return result
 
 
+def attach_mase_scale(
+    panel: RetailPanel,
+    predictions: pd.DataFrame,
+    origin: pd.Timestamp,
+) -> pd.DataFrame:
+    """Attach each forecast row's training-only weekly-change scale for MASE."""
+    row_keys = pd.MultiIndex.from_frame(predictions[SERIES_KEYS])
+    series_codes = panel.series_keys.get_indexer(row_keys)
+    if (series_codes < 0).any():
+        raise ValueError("A forecast row contains a series with no training history.")
+    scales_by_series = panel.seasonal_naive_scales(origin)
+    predictions["mase_scale"] = scales_by_series[series_codes]
+    return predictions
+
+
 def get_validation_origins(
     train: pd.DataFrame,
     evaluation: pd.DataFrame,
