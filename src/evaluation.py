@@ -515,6 +515,7 @@ def write_model_report(
     save_prediction_files: bool = True,
     diagnostic_learning_curve: pd.DataFrame | None = None,
     baseline_candidates: dict[str, pd.DataFrame] | None = None,
+    fit_assessment_note: str | None = None,
 ) -> dict[str, dict[str, float | int]]:
     """Save one short readable scorecard and keep detailed files beside it."""
     folder = output_root / model_name
@@ -693,6 +694,14 @@ def write_model_report(
         fit_visual = "No training-fit chart is needed for a rule-based forecast."
         fit_chart_note = ""
         fit_explanation = "Compare this rule's MAE and WAPE with the other model scorecards."
+    elif fit_assessment_note:
+        fit_story = fit_assessment_note
+        fit_visual = "No training-fit chart applies to this frozen, zero-shot forecast."
+        fit_chart_note = ""
+        fit_explanation = (
+            "Use the rolling validation and held-out scores to compare its forecast "
+            "accuracy with the trained models."
+        )
     elif train_metrics is None:
         fit_story = (
             "Training errors could not be matched to these validation weeks, so this report "
