@@ -62,8 +62,8 @@ checkpoints/
 saved_models/
 # Local scorecards, diagrams, and the metrics guide stay out of git.
 metrics/*
-PROJECT_PLAN.md
-PIPELINE_COMMANDS.md
+output
+tests
 
 # ==============================
 # Experiment Tracking
@@ -75,6 +75,9 @@ wandb/
 lightning_logs/
 tensorboard/
 optuna.db
+
+# Local chat history and generated retrieval and forecast caches.
+state/
 
 # ==============================
 # Logs & Temporary Files
