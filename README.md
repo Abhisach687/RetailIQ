@@ -20,7 +20,7 @@ datasets/raw/train.parquet
 datasets/raw/eval.parquet
 ```
 
-### Download the dataset
+### How to Download the dataset?
 
 The [Initial Data Assessment notebook](notebooks/Initial%20Data%20Assessment.ipynb) can download the files for you. After installing the project requirements and selecting the RetailIQ kernel, open the notebook with its working directory set to `notebooks/` and run the **Make the dataset files available** cell in section 1. It creates `datasets/raw/`, reuses files already there, and downloads only missing files from the [FreshRetailNet-LT dataset on Hugging Face](https://huggingface.co/datasets/Dingdong-Inc/FreshRetailNet-LT/tree/main/data) using `huggingface_hub` (included in `requirements.txt`).
 
