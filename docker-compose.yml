@@ -1,0 +1,52 @@
+services:
+  api:
+    build:
+      context: .
+      dockerfile: src/backend/Dockerfile
+    environment:
+      RETAILIQ_PROJECT: /app
+      CHAT_DB: /app/state/chat.sqlite3
+      HF_HOME: /app/cache/huggingface
+      SENTENCE_TRANSFORMERS_HOME: /app/cache/sentence-transformers
+      GROQ_API_KEY: ${GROQ_API_KEY:-}
+      GROQ_MODEL: ${GROQ_MODEL:-openai/gpt-oss-120b}
+      RETAILIQ_RAG_DIR: /app/state/rag/chroma
+    volumes:
+      - ./datasets:/app/datasets:ro
+      - ./saved_models:/app/saved_models:ro
+      - ./metrics:/app/metrics:ro
+      - retailiq_state:/app/state
+      - retailiq_cache:/app/cache
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: 1
+              capabilities: [gpu]
+    ports:
+      - "8000:8000"
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health', timeout=5)"]
+      interval: 30s
+      timeout: 10s
+      retries: 5
+      start_period: 180s
+    restart: unless-stopped
+
+  streamlit:
+    build:
+      context: .
+      dockerfile: src/frontend/Dockerfile
+    environment:
+      API_BASE_URL: http://api:8000
+    depends_on:
+      api:
+        condition: service_healthy
+    ports:
+      - "${STREAMLIT_PORT:-8501}:8501"
+    restart: unless-stopped
+
+volumes:
+  retailiq_cache:
+  retailiq_state:
