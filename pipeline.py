@@ -265,6 +265,15 @@ def _already_trained(model_name: str, metrics_dir: Path) -> bool:
     return artifact.exists()
 
 
+def _all_models_already_trained(metrics_dir: Path) -> bool:
+    """Return whether every planned model has a complete saved run."""
+    return _baselines_already_trained(metrics_dir) and all(
+        _already_trained(name, metrics_dir)
+        for name in PLANNED_MODELS
+        if name != "baselines"
+    )
+
+
 def _read_saved_predictions(
     path: Path,
     row_keys: list[str],
@@ -1600,6 +1609,18 @@ def main(argv: list[str] | None = None) -> int:
         except (FileNotFoundError, ValueError) as error:
             print(f"Could not reevaluate saved models: {error}")
             return 2
+
+    # Avoid even loading the large training dataset when every requested model
+    # already has its checkpoint and saved evaluation outputs.
+    if (
+        args.command == "train"
+        and args.model == "all"
+        and not args.retrain
+        and _all_models_already_trained(args.metrics_dir)
+    ):
+        print("All models are already trained and evaluated; nothing to retrain.")
+        print("Use --retrain to fit or evaluate them again.")
+        return 0
 
     # A complete saved run is reused unless the user explicitly asks to train again.
     if args.command == "train" and args.model != "all" and not args.retrain:
