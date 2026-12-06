@@ -44,6 +44,11 @@ from src.models.lstm_model import (
     save_artifact as save_lstm_artifact,
 )
 from src.models.tune_lstm import tune_on_rolling_folds as tune_lstm_on_rolling_folds
+from src.models.timesfm3_model import (
+    checkpoint_is_downloaded as timesfm3_checkpoint_is_downloaded,
+    evaluate_timesfm3,
+)
+from src.model_comparison import generate_model_comparison
 
 
 PLANNED_MODELS = [
@@ -54,9 +59,7 @@ PLANNED_MODELS = [
     "mlp_tuned",
     "lstm",
     "lstm_tuned",
-    "tft",
-    "timesfm",
-    "ensemble",
+    "timesfm3",
 ]
 
 
@@ -251,6 +254,11 @@ def _already_trained(model_name: str, metrics_dir: Path) -> bool:
     # Rule-based baselines have no fitted model file.
     if model_name in BASELINE_NAMES:
         return True
+
+    if model_name == "timesfm3":
+        return timesfm3_checkpoint_is_downloaded(
+            Path("saved_models") / "timesfm3"
+        )
 
     extension = ".pt" if model_name in {"mlp", "mlp_tuned", "lstm", "lstm_tuned"} else ".joblib"
     artifact = Path("saved_models") / f"{model_name}{extension}"
@@ -1314,6 +1322,74 @@ def _run_tuned_lstm(
     )
 
 
+def _run_timesfm3(
+    panel: RetailPanel,
+    evaluation: pd.DataFrame,
+    origins: list[pd.Timestamp],
+    metrics_dir: Path,
+    data_dir: Path,
+    *,
+    batch_size: int,
+    device: str | None,
+) -> None:
+    """Evaluate frozen TimesFM3 on the same rolling and held-out rows."""
+    checkpoint_dir = Path("saved_models") / "timesfm3"
+    scoring_origins = _comparison_origins(origins)
+    expected_validation = _expected_validation_rows(panel, scoring_origins)
+    # Reuse the already validated, training-only summary of nested hourly data.
+    # This creates or reuses datasets/processed/lstm_hourly_features_train.npy;
+    # evaluation-week hourly arrays are never read as model inputs.
+    hourly_history = _prepare_lstm_history(data_dir, panel)
+    validation, holdout, parameters = evaluate_timesfm3(
+        panel,
+        evaluation,
+        origins,
+        checkpoint_dir,
+        hourly_history,
+        batch_size=batch_size,
+        device=device,
+    )
+    parameters["rolling_validation_origins"] = [
+        origin.date().isoformat() for origin in scoring_origins
+    ]
+    cold_start_rows = int(
+        (validation["prediction_source"] != "timesfm3").sum()
+    )
+    holdout_cold_start_rows = int(
+        (holdout["prediction_source"] != "timesfm3").sum()
+    )
+
+    metrics = write_model_report(
+        "timesfm3",
+        validation,
+        holdout,
+        notes=[
+            "TimesFM 3.0 is used in frozen, zero-shot mode; no RetailIQ training or tuning is performed.",
+            "Each city-store-product series is forecast independently because the source panel is sparse and the model's numeric covariates cannot meaningfully encode arbitrary store and product IDs.",
+            "Input context is the daily sales history through the forecast origin. Missing dates stay unknown; TimesFM3 internally interpolates gaps, and an observed-date indicator is supplied as a past-only covariate.",
+            "Past stockout fraction and the validated six four-hour sales shares plus six stock-status rates are past-only covariates. Weekday and annual-cycle values are known calendar covariates for both context and forecast dates.",
+            f"Nested hourly values were summarized from training rows and cached at {hourly_history.cache_path}; the preprocessing checks that hourly sales sum to daily sales and hourly stock flags match the recorded stockout count.",
+            f"Forecasts without any history at the origin use the training-only global median ({cold_start_rows:,} validation rows; {holdout_cold_start_rows:,} held-out rows).",
+            "The point prediction is TimesFM3's median quantile, constrained to nonnegative values. q10 and q90 are saved in prediction files as an 80% forecast interval; interval calibration is not included in the shared point-metric scorecard.",
+            "The locally downloaded TimesFM 3.0 checkpoint weights are licensed for non-commercial, non-production use only.",
+        ],
+        output_root=metrics_dir,
+        expected_validation=expected_validation,
+        expected_holdout=evaluation,
+        parameters=parameters,
+        fit_assessment_note=(
+            "TimesFM3 is a frozen pretrained model used without RetailIQ fine-tuning. "
+            "Overfitting to this project's training rows does not apply; this run has "
+            "no project-specific training loss curve."
+        ),
+    )
+    print(
+        f"timesfm3: rolling MAE={metrics['validation']['mae']:.4f}, "
+        f"WAPE={metrics['validation']['wape_pct']:.2f}%; "
+        f"held-out WAPE={metrics['holdout']['wape_pct']:.2f}%"
+    )
+
+
 def _trial_count(args: argparse.Namespace, model_name: str) -> int:
     """Keep a reasonable trial budget for each search command."""
     if args.trials is not None:
@@ -1359,8 +1435,40 @@ def _parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Regenerate reports for all saved models from their predictions, without training (use with `train all`).",
     )
+    train.add_argument(
+        "--timesfm-batch-size",
+        type=int,
+        default=4,
+        help="TimesFM3 series per inference batch (default: 4; increase only if memory allows).",
+    )
+    train.add_argument(
+        "--timesfm-device",
+        choices=("cpu", "cuda"),
+        default=None,
+        help="TimesFM3 inference device; by default the library uses CUDA when available, otherwise CPU.",
+    )
     train.add_argument("--data-dir", type=Path, default=Path("datasets/raw"))
     train.add_argument("--metrics-dir", type=Path, default=Path("metrics"))
+
+    evaluate = subparsers.add_parser(
+        "evaluate", help="Evaluate a pretrained model without fine-tuning it."
+    )
+    evaluate.add_argument("model", help="Implemented pretrained model: timesfm3.")
+    evaluate.add_argument("--folds", type=int, default=5)
+    evaluate.add_argument(
+        "--batch-size",
+        type=int,
+        default=4,
+        help="TimesFM3 series per inference batch (default: 4).",
+    )
+    evaluate.add_argument(
+        "--device",
+        choices=("cpu", "cuda"),
+        default=None,
+        help="Inference device; default is CUDA when available, otherwise CPU.",
+    )
+    evaluate.add_argument("--data-dir", type=Path, default=Path("datasets/raw"))
+    evaluate.add_argument("--metrics-dir", type=Path, default=Path("metrics"))
 
     tune = subparsers.add_parser("tune", help="Tune an implemented model on rolling validation data.")
     tune.add_argument("model", help="Currently implemented tuners: lightgbm, mlp, and lstm.")
@@ -1391,7 +1499,10 @@ def _parser() -> argparse.ArgumentParser:
     tune.add_argument("--data-dir", type=Path, default=Path("datasets/raw"))
     tune.add_argument("--metrics-dir", type=Path, default=Path("metrics"))
 
-    subparsers.add_parser("compare", help="Model comparison is planned; compare model scorecards manually for now.")
+    compare = subparsers.add_parser(
+        "compare", help="Compare saved model forecasts and generate metrics and charts."
+    )
+    compare.add_argument("--metrics-dir", type=Path, default=Path("metrics"))
 
     subparsers.add_parser("models", help="List planned model commands and implementation status.")
     return parser
@@ -1409,6 +1520,7 @@ def main(argv: list[str] | None = None) -> int:
             "mlp_tuned",
             "lstm",
             "lstm_tuned",
+            "timesfm3",
         }
         for name in PLANNED_MODELS:
             status = "Implemented" if name in implemented else "Not implemented yet"
@@ -1418,16 +1530,50 @@ def main(argv: list[str] | None = None) -> int:
                 status += " (run `pipeline tune mlp`)"
             if name == "lstm_tuned":
                 status += " (run `pipeline tune lstm`)"
+            if name == "timesfm3":
+                status += " (run `pipeline evaluate timesfm3`; pretrained zero-shot model)"
             print(f"{name}: {status}")
         return 0
 
     if args.command == "compare":
-        print("Not implemented yet. Compare the metrics.md files in metrics/<model>/ manually.")
+        try:
+            outputs = generate_model_comparison(args.metrics_dir)
+        except (FileNotFoundError, ValueError) as error:
+            print(f"Could not compare saved models: {error}")
+            return 2
+        print(f"Model comparison: {outputs['report']}")
+        print(f"Metric table: {outputs['metrics']}")
+        print(f"Metric leaders: {outputs['metric_leaders']}")
+        print(f"Validation chart: {outputs['validation_chart']}")
+        print(f"Held-out chart: {outputs['holdout_chart']}")
+        print(f"Forecast-horizon chart: {outputs['horizon_chart']}")
+        return 0
+
+    if args.command == "evaluate":
+        if args.model != "timesfm3":
+            print("Currently implemented pretrained evaluation: timesfm3.")
+            return 2
+        evaluation, panel = load_run_data(args.data_dir)
+        origins = get_validation_origins(panel.frame, evaluation, args.folds)
+        print("Rolling validation origins:", ", ".join(day.date().isoformat() for day in origins))
+        _ensure_baselines(panel, evaluation, origins, args.metrics_dir, retrain=False)
+        _run_timesfm3(
+            panel,
+            evaluation,
+            origins,
+            args.metrics_dir,
+            args.data_dir,
+            batch_size=args.batch_size,
+            device=args.device,
+        )
         return 0
 
     if args.command == "train" and args.model not in PLANNED_MODELS and args.model != "all":
         print(f"Unknown model: {args.model}. Run `pipeline models` to list planned models.")
         return 2
+    if args.command == "tune" and args.model == "timesfm3":
+        print("TimesFM3 uses frozen pretrained weights and has no tuning workflow.")
+        return 0
     if args.command == "tune" and args.model not in ("lightgbm", "mlp", "lstm"):
         if args.model in PLANNED_MODELS:
             print(f"Tuning {args.model}: Not implemented yet")
@@ -1437,7 +1583,7 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.command == "train" and args.model not in (
         "baselines", "lightgbm", "lightgbm_tuned", "mlp", "mlp_tuned",
-        "lstm", "lstm_tuned", "all"
+        "lstm", "lstm_tuned", "timesfm3", "all"
     ):
         print(f"Training {args.model}: Not implemented yet")
         return 0
@@ -1474,6 +1620,11 @@ def main(argv: list[str] | None = None) -> int:
             args.model, args.metrics_dir
         ):
             print(f"Already trained: {args.model}")
+            return 0
+        if args.model == "timesfm3" and _already_trained(
+            args.model, args.metrics_dir
+        ):
+            print("Already evaluated: timesfm3")
             return 0
     if args.command == "tune" and not args.retrain:
         tuned_name = {
@@ -1573,6 +1724,17 @@ def main(argv: list[str] | None = None) -> int:
                 max_epochs=args.lstm_epochs,
                 patience=args.lstm_patience,
                 seed=args.seed,
+            )
+        if args.model == "timesfm3":
+            _ensure_baselines(panel, evaluation, origins, metrics_dir, retrain=False)
+            _run_timesfm3(
+                panel,
+                evaluation,
+                origins,
+                metrics_dir,
+                data_dir,
+                batch_size=args.timesfm_batch_size,
+                device=args.timesfm_device,
             )
         if args.model == "all":
             _ensure_baselines(
@@ -1675,8 +1837,19 @@ def main(argv: list[str] | None = None) -> int:
                 print("Already trained: lstm")
                 print("Already trained: lstm_tuned")
 
-            for name in ("tft", "timesfm", "ensemble"):
-                print(f"Training {name}: Not implemented yet")
+            if args.retrain or not _already_trained("timesfm3", metrics_dir):
+                _run_timesfm3(
+                    panel,
+                    evaluation,
+                    origins,
+                    metrics_dir,
+                    data_dir,
+                    batch_size=args.timesfm_batch_size,
+                    device=args.timesfm_device,
+                )
+            else:
+                print("Already evaluated: timesfm3")
+
         return 0
 
     if args.command == "tune":
